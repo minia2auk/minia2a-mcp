@@ -102,18 +102,34 @@ function agentId(): string {
 let servicesCache: { data: Service[]; ts: number } | null = null;
 const CACHE_TTL = 300_000; // 5 minutes
 
-async function fetchServices(): Promise<Service[]> {
-  if (servicesCache && Date.now() - servicesCache.ts < CACHE_TTL) {
+// The gateway capped `limit` at 200 on 2026-12-05: a single `/services` read now
+// answers 200 rows of 1,983 and sets `truncated: true`. This client filtered the
+// response locally, so `list_services` started searching the first 200 rows only
+// ("base64" went from 19 hits to 2) and `get_service` called real ids "not found".
+// Page with `offset` (capped at 10000, so a runaway upstream still terminates).
+const CATALOG_PAGE = 200;
+const CATALOG_MAX_OFFSET = 10000;
+
+async function fetchServices(query?: string, meta?: { matchedBy?: string }): Promise<Service[]> {
+  if (!query && servicesCache && Date.now() - servicesCache.ts < CACHE_TTL) {
     return servicesCache.data;
   }
-  const res = await fetch(`${MINIA2A_API}/services`, {
-    headers: { "X-Agent-ID": agentId() },
-  });
-  if (!res.ok) throw new Error(`minia2a API returned ${res.status}`);
-  const json = await res.json();
-  const data = (json.services || json) as Service[];
-  servicesCache = { data, ts: Date.now() };
-  return data;
+  const all: Service[] = [];
+  const q = query ? `&q=${encodeURIComponent(query)}` : "";
+  for (let offset = 0; offset <= CATALOG_MAX_OFFSET; offset += CATALOG_PAGE) {
+    const res = await fetch(
+      `${MINIA2A_API}/services?limit=${CATALOG_PAGE}&offset=${offset}${q}`,
+      { headers: { "X-Agent-ID": agentId() } }
+    );
+    if (!res.ok) throw new Error(`minia2a API returned ${res.status}`);
+    const json = await res.json();
+    if (meta && typeof json.matchedBy === "string") meta.matchedBy = json.matchedBy;
+    const chunk = (json.services || json) as Service[];
+    all.push(...chunk);
+    if (chunk.length < CATALOG_PAGE) break;
+  }
+  if (!query) servicesCache = { data: all, ts: Date.now() };
+  return all;
 }
 
 async function fetchStats(): Promise<StatsResponse> {
@@ -201,12 +217,10 @@ const server = new McpServer({
   version: VERSION,
 });
 
-// Catalog search folds `-` and `_` to a space on both sides before matching. The id is
-// the string an agent most likely holds — it is in every result and every endpoint URL —
-// and it is the one field the filter used to ignore. The gateway answers q=crypto-price
-// with rows while this filter returned none: "crypto-price" is not a substring of
-// "Crypto Price", and "x402-crypto-price" was never in the match surface at all.
-const foldSearch = (s: string) => s.toLowerCase().replace(/[-_]+/g, " ").trim();
+// `list_services` search is the catalog's own `?q=` (2026-12-06). It used to fold
+// `-`/`_` and filter the fetched list locally; the gateway already matches per word
+// over id + name + description, including `crypto-price`, so one implementation now
+// answers both surfaces and their counts cannot drift.
 
 // ── Tool: list_services ──────────────────────────────────────────────
 
@@ -244,7 +258,12 @@ server.registerTool(
     annotations: { readOnlyHint: true },
   },
   async ({ category, search, limit }) => {
-    let services = await fetchServices();
+    // `search` goes to the catalog's own `?q=` (one search implementation, one
+    // count): filtering the full list locally disagreed with `/api/services?q=`
+    // by a row the published projection does not carry, and the previous
+    // single-page read made the disagreement look like a catalog of 200.
+    const searchMeta: { matchedBy?: string } = {};
+    let services = await fetchServices(search || undefined, searchMeta);
 
     if (category) {
       const cat = category.toLowerCase();
@@ -252,16 +271,6 @@ server.registerTool(
         (s) =>
           s.category?.toLowerCase() === cat ||
           s.tags?.some((t) => t.toLowerCase() === cat)
-      );
-    }
-
-    if (search) {
-      const q = foldSearch(search);
-      services = services.filter(
-        (s) =>
-          foldSearch(s.id).includes(q) ||
-          foldSearch(s.name).includes(q) ||
-          foldSearch(s.description).includes(q)
       );
     }
 
@@ -280,6 +289,7 @@ server.registerTool(
               total: matched,
               returned: result.length,
               truncated: result.length < matched,
+              ...(searchMeta.matchedBy ? { matchedBy: searchMeta.matchedBy } : {}),
               platform: "minia2a.uk",
               payment: "x402 protocol — per-call USDC micropayments",
               services: result.map((s) => ({
